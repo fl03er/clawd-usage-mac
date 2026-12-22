@@ -5,7 +5,7 @@
 #   ./build.sh release   universal build (Apple Silicon + Intel) zipped into dist/
 set -e
 cd "$(dirname "$0")"
-VERSION=0.6.0
+VERSION=0.7.0
 APP=ClawdUsage.app
 # Build and sign in a scratch folder, then copy: a synced folder (iCloud Desktop) gets File Provider attributes on
 # the bundle while codesign runs, and codesign refuses a bundle with those.

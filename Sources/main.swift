@@ -23,6 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     var usageAt: Date?
     var stale = false
     var errorText: String?
+    // Why the numbers are missing (diagnosed after a failed probe); told once per kind, then again once fixed.
+    enum Problem: String { case noCLI, notLoggedIn, timeout, launchFailed, format }
+    var problem: Problem?
+    var problemTold: Problem?
     var sessions: [Sess] = []
     var claudePath: String?
     var probe: Process?
@@ -91,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let p = findClaude()
             DispatchQueue.main.async {
                 self.claudePath = p
-                if p == nil { self.errorText = L("claude CLI를 찾지 못했습니다. Claude Code를 설치하세요.", "Couldn't find the claude CLI. Install Claude Code."); self.view.needsDisplay = true }
+                if p == nil { self.setProblem(.noCLI) }
                 self.runProbe()
                 self.refreshVersion()
             }
@@ -179,33 +183,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { stale = true; return }
+        do { try p.run() } catch { stale = true; setProblem(.launchFailed); return }
         probe = p
-        DispatchQueue.main.asyncAfter(deadline: .now() + 40) { if p.isRunning { p.terminate() } }
+        var timedOut = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 40) { if p.isRunning { timedOut = true; p.terminate() } }
         DispatchQueue.global().async {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             let text = String(decoding: data, as: UTF8.self)
-            DispatchQueue.main.async { self.probe = nil; self.handleUsage(text) }
+            DispatchQueue.main.async { self.probe = nil; self.handleUsage(text, timedOut: timedOut) }
         }
     }
 
-    func handleUsage(_ text: String) {
+    func handleUsage(_ text: String, timedOut: Bool = false) {
         if let u = parseUsage(text) {
             checkAlerts(old: usage, new: u)
-            usage = u; usageAt = Date(); stale = false; errorText = nil
+            usage = u; usageAt = Date(); stale = false
+            setProblem(nil)
             if !demo { history.add(u) }
+            finishUsageUpdate()
         } else {
-            // Keep the last numbers and mark them stale.
+            // Keep the last numbers and mark them stale, then find out why they are missing.
             stale = usage != nil
-            if usage == nil {
-                errorText = L("사용량 한도를 받지 못했습니다. 터미널에서 `claude auth login`으로 Claude 구독 계정에 로그인하세요.",
-                               "No limits from /usage. Log in with your Claude subscription: run `claude auth login` in a terminal.")
-            }
+            if timedOut { setProblem(.timeout); return }
+            diagnose()
         }
+    }
+
+    func finishUsageUpdate() {
         view.setMood(sessions: sessions, usage: usage)
         updateStatusTitle()
         view.needsDisplay = true
+    }
+
+    // `claude auth status` tells "signed out" (fix: log in) from "logged in but /usage looks different" (fix: update).
+    func diagnose() {
+        guard let exe = claudePath else { setProblem(.noCLI); return }
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: exe)
+            p.arguments = ["auth", "status"]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            p.environment = env
+            let pipe = Pipe()
+            p.standardOutput = pipe; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+            var out = ""
+            if (try? p.run()) != nil {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if p.isRunning { p.terminate() } }
+                out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                p.waitUntilExit()
+            }
+            let loggedOut = out.range(of: "\"loggedIn\"\\s*:\\s*false", options: .regularExpression) != nil
+            DispatchQueue.main.async { self.setProblem(loggedOut ? .notLoggedIn : .format) }
+        }
+    }
+
+    func problemText(_ p: Problem) -> String {
+        switch p {
+        case .noCLI: return L("claude CLI를 찾지 못했습니다. Claude Code를 설치하세요.", "Couldn't find the claude CLI. Install Claude Code.")
+        case .notLoggedIn: return L("Claude에서 로그아웃된 상태예요. 메뉴(우클릭) ▸ 'Claude 로그인…'으로 구독 계정에 다시 로그인하세요.",
+                                    "Signed out of Claude. Right-click ▸ 'Log in to Claude…' to sign in with your subscription.")
+        case .timeout: return L("claude가 40초 안에 응답하지 않았어요. 네트워크를 확인하고 '지금 새로고침'을 눌러 보세요.",
+                                "claude didn't answer within 40 s. Check your network, then 'Refresh now'.")
+        case .launchFailed: return L("claude를 실행하지 못했습니다. 설치 상태와 권한을 확인하세요.", "Couldn't launch claude. Check the installation and permissions.")
+        case .format: return L("로그인은 돼 있는데 /usage 형식을 읽지 못했어요. claude 버전이 바뀌었을 수 있으니 이 앱을 업데이트하세요.",
+                               "Logged in, but /usage couldn't be read. claude may have changed its output - update this app.")
+        }
+    }
+    func problemShort(_ p: Problem) -> String {
+        switch p {
+        case .noCLI: return L("CLI 없음", "no CLI")
+        case .notLoggedIn: return L("로그인 필요", "log in")
+        case .timeout: return L("응답 없음", "no reply")
+        case .launchFailed: return L("실행 실패", "launch failed")
+        case .format: return L("읽기 실패", "unreadable")
+        }
+    }
+
+    // nil = all good. Tells the user once per problem, and once more when it is gone.
+    func setProblem(_ p: Problem?) {
+        problem = p
+        errorText = p.map(problemText)
+        if let p, problemTold != p, alertsOn, !demo {
+            problemTold = p
+            notify(L("Claude 사용량을 가져오지 못했어요", "Can't read Claude usage"), problemText(p))
+        } else if p == nil, problemTold != nil {
+            problemTold = nil
+            if alertsOn, !demo { notify(L("Claude 사용량이 다시 보여요", "Claude usage is back"), L("정상적으로 불러오고 있어요.", "Reading it normally again.")) }
+        }
+        finishUsageUpdate()
     }
 
     // MARK: alerts
@@ -320,6 +387,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // MARK: menu bar
 
     func updateStatusTitle() {
+        // A problem always shows in the menu bar: a number that silently froze is worse than a warning.
+        if let p = problem {
+            let warn = " ⚠︎ " + problemShort(p)
+            statusItem.button?.title = usage?.session == nil ? warn : warn + " · " + (usage?.session.map { "\($0.pct)%" } ?? "")
+            return
+        }
         guard let s = usage?.session else { statusItem.button?.title = stale ? " –" : ""; return }
         statusItem.button?.title = " \(s.pct)%" + (s.reset.map { " \(clock($0))" } ?? "")
     }
@@ -334,11 +407,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let g = buildGeo(f)
         let sk = skin()
         let acc = accessoryRects(sk, f)
-        let k = 1.2   // menu bar size relative to the original 20x18 icon
-        let img = NSImage(size: NSSize(width: 2 + 18 * k, height: 18 * k), flipped: true) { _ in
-            let oy = 3.5 * k
+        let k = 1.30   // menu bar size relative to the original 20x18 icon (1.44 less 10%)
+        let ih = 13.2 * k + 2   // content is 13.2k tall; keep the image within the menu bar (22pt)
+        let img = NSImage(size: NSSize(width: 2 + 18 * k, height: ih), flipped: true) { _ in
+            let oy = 1.0
+            // One path per colour so neighbouring pixel rects rasterise together - no hairline seams (stripes).
             func fill(_ rects: [CGRect]) {
-                for r in rects { NSBezierPath(rect: CGRect(x: 1 + r.minX * k, y: oy + r.minY * 1.1 * k, width: r.width * k, height: r.height * 1.1 * k)).fill() }
+                let path = NSBezierPath()
+                for r in rects { path.appendRect(CGRect(x: 1 + r.minX * k, y: oy + r.minY * 1.1 * k, width: r.width * k, height: r.height * 1.1 * k)) }
+                path.windingRule = .nonZero
+                path.fill()
             }
             hexColor("#C29E66").setFill(); fill(g.sand)
             sk.body.setFill(); fill(g.body)
@@ -367,12 +445,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func buildMenu() -> NSMenu {
         let m = NSMenu()
         func info(_ s: String) { let it = NSMenuItem(title: s, action: nil, keyEquivalent: ""); it.isEnabled = false; m.addItem(it) }
+        if let p = problem { info("⚠︎ " + problemText(p)); m.addItem(.separator()) }
         if let u = usage {
             if let s = u.session { info(L("현재 세션", "Session") + " \(s.pct)%" + (s.reset.map { L(" · \(clock($0)) 리셋", " · resets \(clock($0))") } ?? "")) }
             if let w = u.week { info(L("주간 한도", "Week") + " \(w.pct)%" + (w.reset.map { L(" · \(clock($0, "E HH:mm")) 리셋", " · resets \(clock($0, "E HH:mm"))") } ?? "")) }
             if let fb = u.fable { info(L("주간 (Fable)", "Fable · week") + " \(fb.pct)%") }
         } else {
-            info(errorText == nil ? L("불러오는 중…", "Loading…") : L("사용량 없음: 터미널에서 claude auth login 필요", "No usage: run claude auth login in a terminal"))
+            if problem == nil { info(L("불러오는 중…", "Loading…")) }
         }
         m.addItem(.separator())
         if sessions.isEmpty { info(L("실행 중인 Claude Code 세션 없음", "No Claude Code sessions running")) }
@@ -386,6 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             (menu ?? m).addItem(it)
         }
         item(L("지금 새로고침", "Refresh now"), #selector(refreshNow))
+        item(problem == .notLoggedIn ? L("Claude 로그인… (로그아웃됨)", "Log in to Claude… (signed out)") : L("Claude 다시 로그인…", "Re-login to Claude…"), #selector(claudeLogin))
         item(L("자세히 보기", "Details"), #selector(toggleDetails), detailsOn)
         let tm = NSMenu()
         item(L("계절 따라 (가을엔 할로윈)", "By season (Halloween in autumn)"), #selector(pickTheme(_:)), themeId == "auto", "auto", in: tm)
@@ -412,6 +492,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return m
     }
 
+    // Opens Terminal running `claude auth login` (browser OAuth); refreshes the numbers once it ends.
+    @objc func claudeLogin() {
+        let exe = claudePath ?? "claude"
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent("clawd-claude-login.command")
+        let script = "#!/bin/zsh\nexport PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n\"\(exe)\" auth login\necho\nread -k 1 '?끝났으면 아무 키나 누르세요 / Press any key to close'\n"
+        do {
+            try script.write(to: f, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
+            NSWorkspace.shared.open(f)
+        } catch { NSSound.beep() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { self.refreshNow() }
+    }
     @objc func refreshNow() { runProbe(); refreshStatus(); projectsAt = nil; refreshProjects() }
     @objc func toggleDetails() {
         defaults.set(!detailsOn, forKey: "details")
